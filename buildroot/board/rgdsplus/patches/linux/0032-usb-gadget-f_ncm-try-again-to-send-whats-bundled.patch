@@ -1,0 +1,70 @@
+From: burrow
+Subject: [PATCH] usb: gadget: f_ncm: try again to send what's bundled
+
+Packets on their way to the computer are bundled, up to 16 KB or 31 of
+them, and a bundle that isn't filled is sent by a timer 0.3 ms after it
+was begun. If all ten of the gadget's requests are with the controller
+just then, as they are at the end of a burst (160 KB waiting, 4 ms of the
+cable's time), u_ether answers the timer NETDEV_TX_BUSY, and that was
+that: the bundle stayed, and no timer was set again, as one's set only
+where a bundle is begun. Whatever came after was added to it and stayed
+too, the other end's packets coming in all the while, until it was full.
+With a computer that only asks now and then who's there, that's many
+minutes: the cable's link looked dead until it was pulled out and put back.
+
+The timer's now set again, after twice as long each time, to 100 ms.
+
+Seen on a unit, 2026-12-15 (burrow.local gone with the farm running on,
+then and the night before): of copies of 0.7 to 1.7 MB off it over ssh, 36
+in 104 stopped, less than 16 KB short of their end, and nothing was
+answered until enough pings had filled the bundle. With 40 requests in
+place of 10 (configfs's qmult), so some are always free, none did in 104.
+With this, and 10 again: none in 104, nor in 600 more, four at a time.
+---
+--- a/drivers/usb/gadget/function/f_ncm.c
++++ b/drivers/usb/gadget/function/f_ncm.c
+@@ -76,6 +76,7 @@
+ 	struct sk_buff			*skb_tx_ndp;
+ 	u16				ndp_dgram_count;
+ 	struct hrtimer			task_timer;
++	u64				tx_retry_nsecs;	/* burrow: see ncm_tx_timeout */
+ };
+ 
+ static inline struct f_ncm *func_to_ncm(struct usb_function *f)
+@@ -105,6 +106,8 @@
+ 
+ /* Delay for the transmit to wait before sending an unfilled NTB frame. */
+ #define TX_TIMEOUT_NSECS	300000
++/* burrow: and at most this long between tries once all the requests are busy */
++#define TX_RETRY_MAX_NSECS	(100 * NSEC_PER_MSEC)
+ 
+ /*
+  * Although max mtu as dictated by u_ether is 15412 bytes, setting
+@@ -1092,6 +1095,7 @@
+ 			/* Note: we skip opts->next_ndp_index */
+ 
+ 			/* Start the timer. */
++			ncm->tx_retry_nsecs = TX_TIMEOUT_NSECS;
+ 			hrtimer_start(&ncm->task_timer, TX_TIMEOUT_NSECS,
+ 				      HRTIMER_MODE_REL_SOFT);
+ 		}
+@@ -1158,7 +1162,18 @@
+ 		 *
+ 		 * This will call directly into u_ether's eth_start_xmit()
+ 		 */
+-		netdev->netdev_ops->ndo_start_xmit(NULL, netdev);
++		if (netdev->netdev_ops->ndo_start_xmit(NULL, netdev) == NETDEV_TX_BUSY) {
++			/*
++			 * burrow: every request's with the controller, as at
++			 * the end of a burst. What's bundled was left there,
++			 * with no timer to send it: again in a while, a longer
++			 * one each time, for a host that's stopped reading.
++			 */
++			ncm->tx_retry_nsecs = min_t(u64, ncm->tx_retry_nsecs * 2,
++						    TX_RETRY_MAX_NSECS);
++			hrtimer_start(&ncm->task_timer, ncm->tx_retry_nsecs,
++				      HRTIMER_MODE_REL_SOFT);
++		}
+ 	}
+ 	return HRTIMER_NORESTART;
+ }

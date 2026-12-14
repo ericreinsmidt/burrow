@@ -1,0 +1,187 @@
+From: burrow
+Subject: [PATCH] power: supply: rk817: hold the battery short of full
+
+A device that lives on the cable keeps its battery at 100%, which wears it.
+charge_control_end_threshold, the usual attribute for it, set below 100
+lowers the charger's target to the RK817's lowest, 4.1 V, about 80%: it
+charges to there and stops by itself, the device running from the cable and
+the battery at rest, as at 100%. The charger turned off instead
+(RK817_CHRG_EN) runs the device from the battery with the cable in (tried on
+an RG DS Plus, 2026-12-17: -1060 mA, the cable untouched).
+
+Finished there isn't full, so the gauge is set to what goes with that
+voltage, not to 100%, and kept from creeping up while the battery rests. One
+that was fuller when the hold began keeps what its gauge said. And finished
+counts as full only with the voltage to show for it: the charger still says so
+after a restart. 100 puts the target back.
+---
+--- a/drivers/power/supply/rk817_charger.c	2026-12-17 07:29:32
++++ b/drivers/power/supply/rk817_charger.c	2026-12-17 07:35:16
+@@ -59,6 +59,16 @@
+ 	bool monitor_ready;
+ 
+ 	/*
++	 * burrow: charging held short of full (charge_control_end_threshold
++	 * below 100), by the charger's own target voltage; and that voltage
++	 * as its register has it for a full charge.
++	 */
++	bool held;
++	u8 full_vol_reg;
++	/* and the charge it finished with there, in mAh; 0 till it has */
++	int held_mah;
++
++	/*
+ 	 * voltage_k and voltage_b values are used to calibrate the ADC
+ 	 * voltage readings. While they are documented in the BSP kernel and
+ 	 * datasheet as voltage_k and voltage_b, there is no further
+@@ -201,6 +211,46 @@
+ 			 bulk_reg, 2);
+ 	regmap_bulk_write(charger->rk808->regmap, RK817_GAS_GAUGE_CAL_OFFSET_H,
+ 			  bulk_reg, 2);
++}
++
++/*
++ * burrow: the charge the battery comes to rest at with the charger's target at
++ * its lowest, 4.1 V: 80% by the open circuit table of the RG DS Plus, the
++ * current it stops at taken off. In thousandths, and half a percent over, so
++ * it reads 80 and not 79.
++ */
++#define RK817_HELD_CHARGE	805
++/*
++ * At rest under this, in uV, it's a battery that was charged to there; over it,
++ * one that was fuller when the hold began, and the gauge is left as it is. On
++ * an RG DS Plus, 2026-12-17: 4.06 V a minute after charging stopped and 4.04 V
++ * from then on, and 4.11 V for one at 88%.
++ */
++#define RK817_HELD_VOLT_MOST	4070000
++/* A full battery is no further than this under its target, in uV, at rest */
++#define RK817_FULL_VOLT_SAG	120000
++
++/*
++ * Charging stops by itself at 4.1 V, and the device goes on running from the
++ * cable with the battery at rest, as it does at 100%. (Turning the charger
++ * off instead, RK817_CHRG_EN, runs the device from the battery with the cable
++ * in.)
++ */
++static int rk817_hold_charge(struct rk817_charger *charger, bool held)
++{
++	int ret;
++
++	ret = regmap_write_bits(charger->rk808->regmap, RK817_PMIC_CHRG_OUT,
++				RK817_CHRG_VOL_SEL,
++				held ? 0 : charger->full_vol_reg << 4);
++	if (ret)
++		return ret;
++	if (charger->held != held) {
++		charger->soc_cal = false;
++		charger->held_mah = 0;
++	}
++	charger->held = held;
++	return 0;
+ }
+ 
+ /*
+@@ -268,11 +318,55 @@
+ 			"Battery voltage of %d is invalid, ignoring.\n",
+ 			charger->volt_avg_uv);
+ 		return -EINVAL;
++	}
++
++	/*
++	 * burrow: finished at the lower target, it isn't full: what's known is
++	 * that it's at the charge that goes with that, once it's down to it.
++	 * And nothing more goes in while it rests, so what the counter adds to
++	 * it by its own drift (11 mA, 6% a day) is taken off again.
++	 */
++	if (charger->held) {
++		if (charger->charge_status != CHARGE_FINISH) {
++			charger->soc_cal = 0;
++			charger->held_mah = 0;
++		} else {
++			int now_mah = charger->charge_now_uah / 1000;
++			bool set = false;
++
++			if (!charger->held_mah)
++				charger->held_mah = now_mah;
++			if (!charger->soc_cal &&
++			    charger->volt_avg_uv <= RK817_HELD_VOLT_MOST) {
++				charger->held_mah = charger->fcc_mah *
++						    RK817_HELD_CHARGE / 1000;
++				charger->soc_cal = 1;
++				set = true;
++			}
++			if (set || now_mah > charger->held_mah +
++					     charger->fcc_mah / 200) {
++				charge_now_adc = CHARGE_TO_ADC(charger->held_mah,
++							       charger->res_div);
++				put_unaligned_be32(charge_now_adc, bulk_reg);
++				regmap_bulk_write(rk808->regmap,
++						  RK817_GAS_GAUGE_Q_INIT_H3,
++						  bulk_reg, 4);
++			}
++		}
++		rk817_record_battery_nvram_values(charger);
++		return 0;
+ 	}
+ 
+ 	/* Calibrate the soc and fcc on a fully charged battery */
+ 
+-	if (charger->charge_status == CHARGE_FINISH && (!charger->soc_cal)) {
++	/*
++	 * burrow: with the voltage to show for it. After a restart the charger
++	 * still says it's finished, and the hold isn't on again yet, so a
++	 * battery held at 80% was taken for a full one.
++	 */
++	if (charger->charge_status == CHARGE_FINISH && (!charger->soc_cal) &&
++	    charger->volt_avg_uv >= 4100000 + charger->full_vol_reg * 50000 -
++				    RK817_FULL_VOLT_SAG) {
+ 		/*
+ 		 * soc should be 100000 and columb counter should show the full
+ 		 * charge capacity. Note that if the device is unplugged for a
+@@ -531,6 +625,9 @@
+ 		break;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+ 		val->intval = charger->bat_voltage_max_design_uv;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = charger->held ? RK817_HELD_CHARGE / 10 : 100;
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -670,6 +767,11 @@
+ 			return -EINVAL;
+ 		charger->fcc_mah = val->intval / 1000;
+ 		return rk817_bat_calib_cap(charger);
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		/* (the one lower target there is, for anything short of full) */
++		if (val->intval < 1 || val->intval > 100)
++			return -EINVAL;
++		return rk817_hold_charge(charger, val->intval < 100);
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -690,6 +792,7 @@
+ 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+ };
+ 
+ static enum power_supply_property rk817_chg_props[] = {
+@@ -705,6 +808,7 @@
+ {
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL:
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -999,6 +1103,8 @@
+ 		       max_chg_cur_ma * 1000);
+ 	}
+ 
++	charger->full_vol_reg = max_chg_vol_reg;
++
+ 	/*
+ 	 * Write the values to the registers, and deliver an emergency warning
+ 	 * in the event they are not written correctly.

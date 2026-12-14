@@ -1,0 +1,26 @@
+From: burrow
+Subject: [PATCH] usb: gadget: f_ncm: short of memory, lose only the one packet
+
+With no memory for a new bundle, ncm_wrap_ntb lost the one it had just
+made ready too (and its memory), and left its pointers to what it had
+freed, for the next packet to be written into. Only the packet that
+brought it on is lost now. By reading; not seen on a unit.
+---
+--- a/drivers/usb/gadget/function/f_ncm.c
++++ b/drivers/usb/gadget/function/f_ncm.c
+@@ -1140,8 +1140,14 @@
+ 		dev_kfree_skb_any(ncm->skb_tx_data);
+ 	if (ncm->skb_tx_ndp)
+ 		dev_kfree_skb_any(ncm->skb_tx_ndp);
++	/*
++	 * burrow: gone, so not to be written to by the next packet; and the
++	 * bundle made ready just before, if there's one, still sent
++	 */
++	ncm->skb_tx_data = NULL;
++	ncm->skb_tx_ndp = NULL;
+ 
+-	return NULL;
++	return skb2;
+ }
+ 
+ /*

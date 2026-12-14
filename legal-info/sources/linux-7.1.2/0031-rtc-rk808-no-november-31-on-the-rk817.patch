@@ -1,0 +1,89 @@
+From: burrow
+Subject: [PATCH] rtc: rk808: no November 31st on the RK817
+
+The RK808's clock counts a 31st of November, and the driver makes up for
+it: it keeps the chip a day further behind for every November since 2016,
+and adds the days back as it reads. It does so for every chip it drives,
+but Rockchip's own driver does it for the RK808 and RK818 only: the
+RK809's and RK817's clocks count November with 30 days.
+
+So on the RG DS Plus's RK817 a clock set in 2026 before December 11th was
+kept 10 days behind, and as the chip went from November 30th straight to
+December 1st, at 00:00 UTC on December 11th, the driver began adding 11: a
+day ahead, to the minute, from the next time it was read. That fits what
+the black unit read that night after its power cycles: 2026-12-12 06:58
+UTC on December 11th. Set again it's right until the chip's next December
+1st, on December 12th, 2027. And an alarm for the day the driver calls
+November 31st would never come.
+
+On the RK809 and RK817 the chip's date is now the date. A clock set by a
+kernel before this one reads 11 days behind (10, if set before December
+11th, 2026) until it's put right: burrow-clock does it, once for a card.
+
+Seen on a unit, 2026-12-15, with the kernel before this: set to 2026-12-10
+23:59:40, 30 seconds on it read 2026-12-12 00:00:10.
+---
+--- a/drivers/rtc/rtc-rk808.c
++++ b/drivers/rtc/rtc-rk808.c
+@@ -53,6 +53,7 @@
+ 	struct regmap *regmap;
+ 	struct rtc_device *rtc;
+ 	struct rk_rtc_compat_reg *creg;
++	bool gregorian;	/* burrow: no November 31st to make up for */
+ 	int irq;
+ };
+ 
+@@ -136,7 +137,8 @@
+ 	tm->tm_mon = (bcd2bin(rtc_data[4] & MONTHS_REG_MSK)) - 1;
+ 	tm->tm_year = (bcd2bin(rtc_data[5] & YEARS_REG_MSK)) + 100;
+ 	tm->tm_wday = bcd2bin(rtc_data[6] & WEEKS_REG_MSK);
+-	rockchip_to_gregorian(tm);
++	if (!rk808_rtc->gregorian)
++		rockchip_to_gregorian(tm);
+ 	dev_dbg(dev, "RTC date/time %ptRd(%d) %ptRt\n", tm, tm->tm_wday, tm);
+ 
+ 	return ret;
+@@ -150,7 +152,8 @@
+ 	int ret;
+ 
+ 	dev_dbg(dev, "set RTC date/time %ptRd(%d) %ptRt\n", tm, tm->tm_wday, tm);
+-	gregorian_to_rockchip(tm);
++	if (!rk808_rtc->gregorian)
++		gregorian_to_rockchip(tm);
+ 	rtc_data[0] = bin2bcd(tm->tm_sec);
+ 	rtc_data[1] = bin2bcd(tm->tm_min);
+ 	rtc_data[2] = bin2bcd(tm->tm_hour);
+@@ -206,7 +209,8 @@
+ 	alrm->time.tm_mday = bcd2bin(alrm_data[3] & DAYS_REG_MSK);
+ 	alrm->time.tm_mon = (bcd2bin(alrm_data[4] & MONTHS_REG_MSK)) - 1;
+ 	alrm->time.tm_year = (bcd2bin(alrm_data[5] & YEARS_REG_MSK)) + 100;
+-	rockchip_to_gregorian(&alrm->time);
++	if (!rk808_rtc->gregorian)
++		rockchip_to_gregorian(&alrm->time);
+ 
+ 	ret = regmap_read(rk808_rtc->regmap, rk808_rtc->creg->int_reg, &int_reg);
+ 	if (ret) {
+@@ -257,7 +261,8 @@
+ 	dev_dbg(dev, "alrm set RTC date/time %ptRd(%d) %ptRt\n",
+ 		&alrm->time, alrm->time.tm_wday, &alrm->time);
+ 
+-	gregorian_to_rockchip(&alrm->time);
++	if (!rk808_rtc->gregorian)
++		gregorian_to_rockchip(&alrm->time);
+ 	alrm_data[0] = bin2bcd(alrm->time.tm_sec);
+ 	alrm_data[1] = bin2bcd(alrm->time.tm_min);
+ 	alrm_data[2] = bin2bcd(alrm->time.tm_hour);
+@@ -389,6 +394,13 @@
+ 	case RK809_ID:
+ 	case RK817_ID:
+ 		rk808_rtc->creg = &rk817_creg;
++		/*
++		 * burrow: these two count November with 30 days, as Rockchip's
++		 * own driver has it (it converts for the RK808 and RK818 only).
++		 * Converted, a clock set before the chip's December 1st reads a
++		 * day ahead from then on.
++		 */
++		rk808_rtc->gregorian = true;
+ 		break;
+ 	default:
+ 		rk808_rtc->creg = &rk808_creg;
