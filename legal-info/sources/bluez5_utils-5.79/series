@@ -1,0 +1,4 @@
+0001-gdbus-define-MAX_INPUT-for-musl.patch
+0002-Leave-config-files-writable-for-owner.patch
+0003-input-fix-HID-compilation-w-o-HoG.patch
+0004-input-fix-HoG-compilation-w-o-HID.patch
