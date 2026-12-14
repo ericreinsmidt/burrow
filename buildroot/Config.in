@@ -1,0 +1,3 @@
+# burrow's own Buildroot packages aren't in this public copy, so there's
+# nothing to list here. The kernel, BusyBox and the rest are Buildroot's
+# packages, set up by configs/rgdsplus_defconfig.
